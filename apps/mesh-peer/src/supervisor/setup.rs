@@ -814,8 +814,24 @@ fn port_free(port: u16, udp: bool) -> bool {
     }
 }
 
+/// The two questions `check` puts to this PC's network, as functions so that a test can answer them without opening a socket: a program that listens on every interface makes Windows ask for firewall permission and keep an inbound rule for that program, and a unit test binary must not do that.
+struct NetworkProbes {
+    port_free: fn(u16, bool) -> bool,
+    lan_address: fn() -> Option<Ipv4Addr>,
+}
+
+/// The real questions, put to this PC.
+const LIVE: NetworkProbes = NetworkProbes {
+    port_free,
+    lan_address,
+};
+
 /// What is wrong, or only worth knowing, on this PC. Changes nothing; reads this user's setup, asks the system a few questions (disk, ports and, on Windows, the network's kind and the firewall's rules through PowerShell).
 pub fn check(paths: &Paths) -> Vec<Finding> {
+    check_with(paths, &LIVE)
+}
+
+fn check_with(paths: &Paths, net: &NetworkProbes) -> Vec<Finding> {
     let mut all = Vec::new();
     let programs = [
         ("the supervisor", &paths.supervisor),
@@ -895,9 +911,9 @@ pub fn check(paths: &Paths) -> Vec<Finding> {
         ("TCP", SUPERVISOR_PORT, false),
         ("UDP", NODE_BASE_PORT, true),
     ] {
-        all.push(if port_free(port, udp) { found(Level::Ok, format!("{what} port {port} is free")) } else { found(Level::Warn, format!("{what} port {port} is in use (the supervisor itself, if it is running; another program if not)")) });
+        all.push(if (net.port_free)(port, udp) { found(Level::Ok, format!("{what} port {port} is free")) } else { found(Level::Warn, format!("{what} port {port} is in use (the supervisor itself, if it is running; another program if not)")) });
     }
-    match lan_address() {
+    match (net.lan_address)() {
         Some(ip) => all.push(found(
             Level::Ok,
             format!("this PC's address on the network is {ip}"),
@@ -961,6 +977,12 @@ pub fn check(paths: &Paths) -> Vec<Finding> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Answers for `check` that open no socket (see `NetworkProbes`): every port is free, and this PC has an address.
+    const OFFLINE: NetworkProbes = NetworkProbes {
+        port_free: |_, _| true,
+        lan_address: || Some(Ipv4Addr::new(192, 0, 2, 10)),
+    };
 
     fn paths() -> Paths {
         Paths::under(Path::new("HOME"), Path::new("PROGRAMS"))
@@ -1468,7 +1490,7 @@ mod tests {
     fn the_check_names_what_is_missing_and_changes_nothing() {
         let home = folder("check");
         let paths = Paths::under(&home, &home);
-        let findings = check(&paths);
+        let findings = check_with(&paths, &OFFLINE);
         let problems: Vec<&str> = findings
             .iter()
             .filter(|f| f.level == Level::Problem)
@@ -1489,7 +1511,7 @@ mod tests {
         std::fs::write(&paths.config, config_text(&paths, &Settings::default())).unwrap();
         std::fs::write(&paths.supervisor, "x").unwrap();
         std::fs::write(&paths.node, "x").unwrap();
-        let findings = check(&paths);
+        let findings = check_with(&paths, &OFFLINE);
         assert!(
             !findings.iter().any(|f| f.level == Level::Problem
                 && (f.text.contains("not there")
@@ -1581,7 +1603,7 @@ mod tests {
         )
         .unwrap();
         std::fs::create_dir_all(&paths.files).unwrap();
-        let findings = check(&paths);
+        let findings = check_with(&paths, &OFFLINE);
         assert!(
             findings
                 .iter()
@@ -1598,7 +1620,7 @@ mod tests {
             files::pretend(&paths.files, file, "LLLF", 5000 + file);
         }
         sign_files(&paths, &files_folder(&paths), 9, |_| {}).unwrap();
-        let findings = check(&paths);
+        let findings = check_with(&paths, &OFFLINE);
         assert!(
             findings.iter().any(|f| f.level == Level::Ok
                 && f.text.contains("a signed list of the node files is there")),
@@ -1608,16 +1630,51 @@ mod tests {
         // a builder's key on this PC that is not the configuration's is a problem
         std::fs::write(&paths.builder_key, hex_of(&manifest::new_key().unwrap().0)).unwrap();
         assert!(
-            check(&paths).iter().any(|f| f.level == Level::Problem
-                && f.text.contains("is not the one of the configuration"))
+            check_with(&paths, &OFFLINE)
+                .iter()
+                .any(|f| f.level == Level::Problem
+                    && f.text.contains("is not the one of the configuration"))
         );
         // a list that is not the builder's is a problem too
         std::fs::write(paths.files.join(manifest::NAME), "garbage").unwrap();
         assert!(
-            check(&paths)
+            check_with(&paths, &OFFLINE)
                 .iter()
                 .any(|f| f.level == Level::Problem && f.text.contains(manifest::NAME))
         );
+        std::fs::remove_dir_all(home).unwrap();
+    }
+
+    #[test]
+    fn the_check_puts_its_network_questions_to_the_probes_it_is_given() {
+        let home = folder("check-probes");
+        let paths = Paths::under(&home, &home);
+        let busy = NetworkProbes {
+            port_free: |_, _| false,
+            lan_address: || None,
+        };
+        let findings = check_with(&paths, &busy);
+        assert!(
+            findings
+                .iter()
+                .any(|f| f.level == Level::Warn && f.text.contains("is in use")),
+            "{findings:?}"
+        );
+        assert!(
+            findings
+                .iter()
+                .any(|f| f.level == Level::Problem && f.text.contains("no network address")),
+            "{findings:?}"
+        );
+        let findings = check_with(&paths, &OFFLINE);
+        assert!(
+            findings
+                .iter()
+                .any(|f| f.level == Level::Ok
+                    && f.text.contains("address on the network is 192.0.2.10")),
+            "{findings:?}"
+        );
+        assert!(!findings.iter().any(|f| f.text.contains("is in use")));
         std::fs::remove_dir_all(home).unwrap();
     }
 }
