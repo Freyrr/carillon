@@ -379,8 +379,19 @@ mod tests {
 
     fn line(from: &mut BufReader<TcpStream>) -> String {
         let mut line = String::new();
-        let _ = from.read_line(&mut line);
-        line.trim().to_string()
+        match from.read_line(&mut line) {
+            Ok(_) => line.trim().to_string(),
+            Err(why) => panic!("a line was waited for and the read failed: {why}"),
+        }
+    }
+
+    /// Waits until `condition` holds, panicking with `what` if it does not within `longest`. What a fixed sleep only hoped for.
+    fn wait_until(what: &str, longest: Duration, condition: impl Fn() -> bool) {
+        let until = Instant::now() + longest;
+        while !condition() {
+            assert!(Instant::now() < until, "timed out waiting for {what}");
+            std::thread::sleep(Duration::from_millis(5));
+        }
     }
 
     #[test]
@@ -395,7 +406,7 @@ mod tests {
             "a status request asks nothing of the ring"
         );
         writeln!(out, "{{\"append\":[1]}}").unwrap();
-        std::thread::sleep(Duration::from_millis(300));
+        // nothing outside shows the request is being waited with, so there is no condition to wait for here: the ring forming and answering below is the proof that a waiting request kept nothing from changing
         assert!(
             !door.busy(Duration::from_secs(60)),
             "a request that waits for a ring does not keep it from changing"
@@ -403,21 +414,30 @@ mod tests {
         door.set(Some(pretend_node()), false, "", Value::Null);
         assert_eq!(line(&mut from), "{\"token\":7}");
         assert_eq!(line(&mut from), "{\"done\":true}");
-        std::thread::sleep(Duration::from_millis(100));
-        assert!(!door.busy(Duration::ZERO));
+        wait_until(
+            "the answered request no longer counts",
+            Duration::from_secs(10),
+            || !door.busy(Duration::ZERO),
+        );
         assert!(
             door.busy(Duration::from_secs(60)),
             "lines went a moment ago"
         );
         writeln!(out, "{{\"append\":[\"slow\"]}}").unwrap();
-        std::thread::sleep(Duration::from_millis(300));
-        assert!(door.busy(Duration::ZERO), "a request is with the ring");
+        wait_until(
+            "a request is with the ring",
+            Duration::from_secs(10),
+            || door.busy(Duration::ZERO),
+        );
         // node 0 ends: the program is told, its connection ends, and the requests without an answer no longer count
         writeln!(out, "{{\"quit\":true}}").unwrap();
         assert!(line(&mut from).starts_with("{\"error\":\"the ring ended before"));
         assert_eq!(line(&mut from), "");
-        std::thread::sleep(Duration::from_millis(300));
-        assert!(!door.busy(Duration::ZERO));
+        wait_until(
+            "the requests without an answer no longer count",
+            Duration::from_secs(10),
+            || !door.busy(Duration::ZERO),
+        );
     }
 
     #[test]
